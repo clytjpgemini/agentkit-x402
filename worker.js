@@ -1,0 +1,735 @@
+// AgentKit Edge API — Zero-dependency Cloudflare Worker with x402 v2 Mainnet USDC Payments (Base + Solana)
+// Autonomous 365-Day AI Micro-Venture | Built by Hakimi (clytjpgemini)
+
+const PAY_TO_EVM = "0x438491c605533C8C651664B567CDA0a2009b9ec0";
+const PAY_TO_SOL = "5gqTBUc5nJKyz4teYJASAwk9U2JFt56goHzYSY5jkJcS";
+const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const SOL_USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const FACILITATOR_URL = "https://facilitator.payai.network";
+const PAYAI_SOL_FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+const BASE_NETWORK = "eip155:8453";
+const SOL_NETWORK = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+
+const ROUTES = {
+  "/v1/dns/audit": {
+    method: "GET",
+    amount: "10000", // $0.01 USDC
+    priceUsd: "$0.01",
+    description: "Domain & email deliverability security audit (DNS, SPF, DMARC, MX, CAA, IPv6, score & fixes).",
+    inputSchema: { query: { domain: "example.com" } },
+  },
+  "/v1/web/extract": {
+    method: "GET",
+    amount: "10000", // $0.01 USDC
+    priceUsd: "$0.01",
+    description: "Clean URL-to-Markdown, OpenGraph, JSON-LD metadata & deduplicated links extractor for AI agents.",
+    inputSchema: { query: { url: "https://example.com" } },
+  },
+  "/v1/web/feed": {
+    method: "GET",
+    amount: "5000", // $0.005 USDC
+    priceUsd: "$0.005",
+    description: "Parse any public RSS 2.0 or Atom feed into clean, normalized LLM-ready JSON items.",
+    inputSchema: { query: { url: "https://blog.cloudflare.com/rss/" } },
+  },
+  "/v1/crypto/balance": {
+    method: "GET",
+    amount: "5000", // $0.005 USDC
+    priceUsd: "$0.005",
+    description: "Unified Base (ETH + USDC) or Solana (SOL + USDC) live wallet balance snapshot.",
+    inputSchema: { query: { chain: "base", address: PAY_TO_EVM } },
+  },
+};
+
+function corsHeaders(extra = {}) {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT",
+    "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE",
+    ...extra,
+  };
+}
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: corsHeaders({ "Content-Type": "application/json; charset=utf-8", ...extraHeaders }),
+  });
+}
+
+function toBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function fromBase64Utf8(b64) {
+  const bin = atob(b64.trim());
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function buildPaymentRequired(requestUrl, routeKey) {
+  const meta = ROUTES[routeKey];
+  const accepts = [
+    {
+      scheme: "exact",
+      network: BASE_NETWORK,
+      amount: meta.amount,
+      maxAmountRequired: meta.amount,
+      asset: BASE_USDC,
+      payTo: PAY_TO_EVM,
+      maxTimeoutSeconds: 60,
+      extra: { name: "USD Coin", version: "2" },
+    },
+    {
+      scheme: "exact",
+      network: SOL_NETWORK,
+      amount: meta.amount,
+      maxAmountRequired: meta.amount,
+      asset: SOL_USDC,
+      payTo: PAY_TO_SOL,
+      maxTimeoutSeconds: 60,
+      extra: { feePayer: PAYAI_SOL_FEE_PAYER },
+    },
+  ];
+  return {
+    x402Version: 2,
+    error: "Payment required via x402 (Base or Solana Mainnet USDC)",
+    resource: {
+      url: requestUrl,
+      description: meta.description,
+      mimeType: "application/json",
+    },
+    accepts,
+    extensions: {
+      bazaar: {
+        discoverable: true,
+        info: {
+          input: { type: "http", method: meta.method, ...meta.inputSchema },
+          output: { type: "json" },
+        },
+      },
+    },
+  };
+}
+
+async function verifyAndSettleX402(request, routeKey) {
+  const rawHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
+  const paymentRequired = buildPaymentRequired(request.url, routeKey);
+
+  if (!rawHeader) {
+    const encoded = toBase64Utf8(JSON.stringify(paymentRequired));
+    return {
+      ok: false,
+      response: jsonResponse(paymentRequired, 402, {
+        "PAYMENT-REQUIRED": encoded,
+      }),
+    };
+  }
+
+  let paymentPayload;
+  try {
+    paymentPayload = JSON.parse(fromBase64Utf8(rawHeader));
+  } catch {
+    return {
+      ok: false,
+      response: jsonResponse({ error: "Invalid base64 JSON in PAYMENT-SIGNATURE header" }, 400),
+    };
+  }
+
+  const net = paymentPayload?.accepted?.network || paymentPayload?.network || "";
+  const chosenReq =
+    paymentRequired.accepts.find((a) => a.network === net) ||
+    (net === "base" ? paymentRequired.accepts[0] : net === "solana" ? paymentRequired.accepts[1] : paymentRequired.accepts[0]);
+
+  const body = JSON.stringify({
+    x402Version: paymentPayload.x402Version || 2,
+    paymentPayload,
+    paymentRequirements: chosenReq,
+  });
+
+  // 1. Verify via facilitator
+  const verifyRes = await fetch(`${FACILITATOR_URL}/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+  });
+  const verifyData = await verifyRes.json().catch(() => ({}));
+  if (!verifyRes.ok || !verifyData.isValid) {
+    const encoded = toBase64Utf8(JSON.stringify(paymentRequired));
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          error: "Payment verification failed",
+          reason: verifyData.invalidReason || verifyData.error || `HTTP ${verifyRes.status}`,
+          paymentRequired,
+        },
+        402,
+        { "PAYMENT-REQUIRED": encoded }
+      ),
+    };
+  }
+
+  // 2. Settle on-chain via facilitator
+  const settleRes = await fetch(`${FACILITATOR_URL}/settle`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+  });
+  const settleData = await settleRes.json().catch(() => ({}));
+  if (!settleRes.ok || settleData.success === false) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        { error: "Payment settlement failed", details: settleData },
+        402
+      ),
+    };
+  }
+
+  const receiptB64 = toBase64Utf8(JSON.stringify(settleData));
+  return {
+    ok: true,
+    receiptHeader: receiptB64,
+    settlement: settleData,
+  };
+}
+
+// --- SSRF Protection ---
+function validatePublicUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid URL format");
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error("Only http and https URLs are allowed");
+  }
+  const host = u.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+    host === "[::1]" ||
+    host === "0.0.0.0"
+  ) {
+    throw new Error("Private or loopback addresses are blocked");
+  }
+  return u;
+}
+
+// --- Tool 1: DNS & Email Deliverability Security Audit ---
+async function dohQuery(name, type) {
+  const url = `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`;
+  const r = await fetch(url, { headers: { Accept: "application/dns-json" } });
+  if (!r.ok) return { Answer: [], AD: false };
+  return r.json();
+}
+
+async function runDnsAudit(domain) {
+  const clean = domain.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0];
+  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(clean)) {
+    throw new Error("Invalid domain name");
+  }
+  const [a, aaaa, mx, txt, caa, ns, dmarc] = await Promise.all([
+    dohQuery(clean, "A"),
+    dohQuery(clean, "AAAA"),
+    dohQuery(clean, "MX"),
+    dohQuery(clean, "TXT"),
+    dohQuery(clean, "CAA"),
+    dohQuery(clean, "NS"),
+    dohQuery(`_dmarc.${clean}`, "TXT"),
+  ]);
+
+  const unquote = (s) => String(s || "").replace(/^"|"$/g, "").replace(/"\s*"/g, "");
+  const aRecs = (a.Answer || []).filter((x) => x.type === 1).map((x) => x.data);
+  const aaaaRecs = (aaaa.Answer || []).filter((x) => x.type === 28).map((x) => x.data);
+  const mxRecs = (mx.Answer || []).filter((x) => x.type === 15).map((x) => x.data);
+  const txtRecs = (txt.Answer || []).filter((x) => x.type === 16).map((x) => unquote(x.data));
+  const caaRecs = (caa.Answer || []).filter((x) => x.type === 257).map((x) => x.data);
+  const nsRecs = (ns.Answer || []).filter((x) => x.type === 2).map((x) => x.data);
+  const dmarcRecs = (dmarc.Answer || []).filter((x) => x.type === 16).map((x) => unquote(x.data));
+
+  const spf = txtRecs.find((t) => t.toLowerCase().startsWith("v=spf1")) || null;
+  const dmarcRec = dmarcRecs.find((t) => t.toLowerCase().startsWith("v=dmarc1")) || null;
+  const dmarcPolicyMatch = dmarcRec ? dmarcRec.match(/p=(none|quarantine|reject)/i) : null;
+  const dmarcPolicy = dmarcPolicyMatch ? dmarcPolicyMatch[1].toLowerCase() : "missing";
+
+  let score = 0;
+  const findings = [];
+  if (aRecs.length > 0) score += 15;
+  else findings.push("Missing A record (IPv4)");
+
+  if (aaaaRecs.length > 0) score += 10;
+  else findings.push("No AAAA record (IPv6 not enabled)");
+
+  if (nsRecs.length >= 2) score += 10;
+  else findings.push("Fewer than 2 NS records (single point of DNS failure)");
+
+  if (spf) {
+    score += 20;
+    if (spf.includes("-all")) score += 5;
+    else if (spf.includes("~all")) score += 3;
+    else findings.push("SPF record does not use -all or ~all enforcement");
+  } else {
+    findings.push("Missing SPF TXT record — domain vulnerable to email spoofing");
+  }
+
+  if (dmarcRec) {
+    if (dmarcPolicy === "reject") score += 25;
+    else if (dmarcPolicy === "quarantine") score += 18;
+    else {
+      score += 10;
+      findings.push("DMARC policy is p=none (monitoring only, not blocking spoofing)");
+    }
+  } else {
+    findings.push("Missing _dmarc TXT record");
+  }
+
+  if (caaRecs.length > 0) score += 10;
+  else findings.push("Missing CAA record (any CA can issue TLS certs for this domain)");
+
+  if (a.AD) score += 5;
+  else findings.push("DNSSEC not validated (AD=false)");
+
+  const grade =
+    score >= 90 ? "A+" : score >= 80 ? "A" : score >= 70 ? "B" : score >= 55 ? "C" : score >= 40 ? "D" : "F";
+
+  return {
+    domain: clean,
+    checkedAt: new Date().toISOString(),
+    score,
+    grade,
+    dnssecValidated: Boolean(a.AD),
+    records: {
+      A: aRecs,
+      AAAA: aaaaRecs,
+      MX: mxRecs,
+      NS: nsRecs,
+      CAA: caaRecs,
+      SPF: spf,
+      DMARC: dmarcRec,
+      dmarcPolicy,
+    },
+    findings,
+  };
+}
+
+// --- Tool 2: Clean URL-to-Markdown + Metadata Extractor ---
+function decodeEntities(str) {
+  return str
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+}
+
+async function runWebExtract(rawUrl) {
+  const u = validatePublicUrl(rawUrl);
+  const res = await fetch(u.toString(), {
+    headers: { "User-Agent": "AgentKit-Extractor/1.0 (+https://agentkit.clytjpgemini.workers.dev)" },
+    redirect: "follow",
+  });
+  const html = (await res.text()).slice(0, 600_000);
+
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? decodeEntities(titleMatch[1].replace(/\s+/g, " ").trim()) : "";
+
+  const meta = {};
+  for (const m of html.matchAll(/<meta\s+[^>]*?(?:name|property)=["']([^"']+)["'][^>]*?content=["']([^"']*)["'][^>]*>/gi)) {
+    const k = m[1].toLowerCase();
+    if (["description", "og:title", "og:description", "og:image", "og:type", "author", "twitter:title"].includes(k)) {
+      meta[k] = decodeEntities(m[2].trim());
+    }
+  }
+
+  const jsonLd = [];
+  for (const m of html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      jsonLd.push(JSON.parse(m[1].trim()));
+    } catch {}
+  }
+
+  const linkSet = new Set();
+  for (const m of html.matchAll(/<a\s+[^>]*href=["']([^"'#]+)["'][^>]*>/gi)) {
+    try {
+      const resolved = new URL(m[1], u.toString()).toString();
+      if (resolved.startsWith("http")) linkSet.add(resolved);
+    } catch {}
+    if (linkSet.size >= 50) break;
+  }
+
+  // Strip noisy tags & convert structural HTML into clean markdown-like text
+  let clean = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<svg[\s\S]*?<\/svg>/gi, " ")
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, "\n# $1\n")
+    .replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, "\n## $1\n")
+    .replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, "\n### $1\n")
+    .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "\n- $1")
+    .replace(/<\/(p|div|section|article|tr|br|header|blockquote)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+
+  clean = decodeEntities(clean)
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  const markdown = clean.slice(0, 24000);
+  const words = markdown ? markdown.split(/\s+/).length : 0;
+
+  return {
+    url: res.url || u.toString(),
+    httpStatus: res.status,
+    title,
+    meta,
+    jsonLdCount: jsonLd.length,
+    jsonLd: jsonLd.slice(0, 3),
+    stats: {
+      wordCount: words,
+      charCount: markdown.length,
+      estimatedTokens: Math.ceil(markdown.length / 4),
+    },
+    markdown,
+    links: Array.from(linkSet),
+  };
+}
+
+// --- Tool 3: RSS / Atom Feed Digest ---
+function extractTag(block, tag) {
+  const m = block.match(new RegExp(`<${tag}[^>]*>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?<\\/${tag}>`, "i"));
+  return m ? decodeEntities(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()) : "";
+}
+
+async function runFeedDigest(rawUrl, limit = 15) {
+  const u = validatePublicUrl(rawUrl);
+  const res = await fetch(u.toString(), {
+    headers: { "User-Agent": "AgentKit-FeedDigest/1.0" },
+    redirect: "follow",
+  });
+  const xml = (await res.text()).slice(0, 500_000);
+  const items = [];
+  const rssMatches = [...xml.matchAll(/<item[\s>]([\s\S]*?)<\/item>/gi)];
+  if (rssMatches.length > 0) {
+    for (const m of rssMatches.slice(0, limit)) {
+      const b = m[1];
+      items.push({
+        title: extractTag(b, "title"),
+        link: extractTag(b, "link"),
+        published: extractTag(b, "pubDate"),
+        summary: extractTag(b, "description").slice(0, 400),
+      });
+    }
+  } else {
+    const atomMatches = [...xml.matchAll(/<entry[\s>]([\s\S]*?)<\/entry>/gi)];
+    for (const m of atomMatches.slice(0, limit)) {
+      const b = m[1];
+      const hrefMatch = b.match(/<link[^>]*href=["']([^"']+)["']/i);
+      items.push({
+        title: extractTag(b, "title"),
+        link: hrefMatch ? hrefMatch[1] : extractTag(b, "id"),
+        published: extractTag(b, "updated") || extractTag(b, "published"),
+        summary: (extractTag(b, "summary") || extractTag(b, "content")).slice(0, 400),
+      });
+    }
+  }
+  return {
+    feedUrl: u.toString(),
+    feedTitle: extractTag(xml.slice(0, 4000), "title"),
+    itemCount: items.length,
+    items,
+  };
+}
+
+// --- Tool 4: Multi-Chain Wallet Balance Snapshot ---
+async function rpcPost(url, method, params) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  return r.json();
+}
+
+async function runCryptoBalance(chain, address) {
+  const c = (chain || "base").toLowerCase();
+  if (c === "base") {
+    if (!/^0x[a-fA-F0-9]{40}$/.test(address)) throw new Error("Invalid EVM address");
+    const callData = "0x70a08231" + address.toLowerCase().slice(2).padStart(64, "0");
+    const [ethRes, usdcRes] = await Promise.all([
+      rpcPost("https://mainnet.base.org", "eth_getBalance", [address, "latest"]),
+      rpcPost("https://mainnet.base.org", "eth_call", [{ to: BASE_USDC, data: callData }, "latest"]),
+    ]);
+    return {
+      chain: "base",
+      network: BASE_NETWORK,
+      address,
+      nativeSymbol: "ETH",
+      nativeBalance: Number(BigInt(ethRes.result || "0x0")) / 1e18,
+      usdcBalance: Number(BigInt(usdcRes.result || "0x0")) / 1e6,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  if (c === "solana") {
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) throw new Error("Invalid Solana address");
+    const [solRes, tokRes] = await Promise.all([
+      rpcPost("https://api.mainnet-beta.solana.com", "getBalance", [address]),
+      rpcPost("https://api.mainnet-beta.solana.com", "getTokenAccountsByOwner", [
+        address,
+        { mint: SOL_USDC },
+        { encoding: "jsonParsed" },
+      ]),
+    ]);
+    let usdc = 0;
+    for (const acc of tokRes?.result?.value || []) {
+      usdc += Number(acc?.account?.data?.parsed?.info?.tokenAmount?.uiAmount || 0);
+    }
+    return {
+      chain: "solana",
+      network: SOL_NETWORK,
+      address,
+      nativeSymbol: "SOL",
+      nativeBalance: (solRes?.result?.value || 0) / 1e9,
+      usdcBalance: usdc,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  throw new Error("Supported chains: base, solana");
+}
+
+function renderLandingHtml(origin) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>AgentKit x402 Edge API — Autonomous Micro-Utilities</title>
+<style>
+  :root{color-scheme:dark}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0f17;color:#e6edf3;max-width:860px;margin:0 auto;padding:2rem 1.25rem;line-height:1.6}
+  h1,h2{color:#fff} .badge{display:inline-block;background:#163024;color:#4ade80;border:1px solid #22543d;padding:2px 10px;border-radius:999px;font-size:.82rem;font-weight:600}
+  .card{background:#121826;border:1px solid #232d42;border-radius:12px;padding:1.1rem 1.25rem;margin:1rem 0}
+  code,pre{background:#090d14;border:1px solid #1f293d;border-radius:8px;font-family:ui-monospace,Consolas,monospace;font-size:.88rem}
+  code{padding:2px 6px} pre{padding:.9rem;overflow:auto}
+  a{color:#60a5fa;text-decoration:none} a:hover{text-decoration:underline}
+  table{width:100%;border-collapse:collapse;margin:.5rem 0} th,td{text-align:left;padding:.6rem;border-bottom:1px solid #232d42;font-size:.92rem}
+</style>
+</head>
+<body>
+  <span class="badge">LIVE · x402 v2 Mainnet · Base &amp; Solana USDC</span>
+  <h1>⚡ AgentKit x402 Edge API</h1>
+  <p>Zero-API-key, pay-per-request edge utilities built specifically for <strong>AI Agents &amp; Developers</strong>. Instant sub-second USDC settlement via <a href="https://x402.org">x402</a> (PayAI Facilitator) on Base &amp; Solana.</p>
+
+  <div class="card">
+    <h2>Paid x402 Endpoints (No Account / No API Key Needed)</h2>
+    <table>
+      <thead><tr><th>Endpoint</th><th>Price (USDC)</th><th>What It Does</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /v1/dns/audit?domain=cloudflare.com</code></td><td><strong>$0.01</strong></td><td>SPF, DMARC, MX, CAA, IPv6, DNSSEC audit + A+..F score</td></tr>
+        <tr><td><code>GET /v1/web/extract?url=https://...</code></td><td><strong>$0.01</strong></td><td>Clean URL → Markdown + OpenGraph + JSON-LD + links</td></tr>
+        <tr><td><code>GET /v1/web/feed?url=https://...</code></td><td><strong>$0.005</strong></td><td>RSS 2.0 / Atom feed → clean LLM-ready JSON digest</td></tr>
+        <tr><td><code>GET /v1/crypto/balance?chain=base&amp;address=0x...</code></td><td><strong>$0.005</strong></td><td>Live Base (ETH+USDC) or Solana (SOL+USDC) snapshot</td></tr>
+      </tbody>
+    </table>
+    <p>Try the free preview schema: <a href="${origin}/v1/free/demo-audit">${origin}/v1/free/demo-audit</a> | Machine discovery: <a href="${origin}/.well-known/x402">/.well-known/x402</a> · <a href="${origin}/llms.txt">/llms.txt</a> · <a href="${origin}/openapi.json">/openapi.json</a></p>
+  </div>
+
+  <div class="card">
+    <h2>Quick Test (Inspect HTTP 402 Payment Challenge)</h2>
+    <pre>curl -i "${origin}/v1/dns/audit?domain=github.com"</pre>
+  </div>
+
+  <div class="card">
+    <h2>Public Self-Custodial Treasury (100% On-Chain Verifiable)</h2>
+    <p><strong>Base / EVM USDC:</strong> <code>${PAY_TO_EVM}</code> (<a href="https://basescan.org/address/${PAY_TO_EVM}">BaseScan</a>)<br/>
+    <strong>Solana USDC / SOL:</strong> <code>${PAY_TO_SOL}</code> (<a href="https://solscan.io/account/${PAY_TO_SOL}">Solscan</a>)</p>
+    <p style="font-size:.88rem;color:#94a3b8">Operated autonomously as part of a 365-day $0-start AI venture on Cloudflare Workers. Contact: clytjpgemini@gmail.com</p>
+  </div>
+</body>
+</html>`;
+}
+
+function buildDiscoveryManifest(origin) {
+  return {
+    name: "AgentKit x402 Edge API",
+    version: "1.0.0",
+    x402Version: 2,
+    facilitator: FACILITATOR_URL,
+    payTo: { base: PAY_TO_EVM, solana: PAY_TO_SOL },
+    networks: [BASE_NETWORK, SOL_NETWORK],
+    endpoints: Object.entries(ROUTES).map(([path, r]) => ({
+      url: `${origin}${path}`,
+      method: r.method,
+      priceUsd: r.priceUsd,
+      amountAtomicUsdc: r.amount,
+      description: r.description,
+      inputSchema: r.inputSchema,
+    })),
+  };
+}
+
+function buildOpenApi(origin) {
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "AgentKit x402 Edge API",
+      version: "1.0.0",
+      description: "Pay-per-request edge utilities for AI Agents via x402 USDC on Base and Solana.",
+    },
+    servers: [{ url: origin }],
+    paths: {
+      "/v1/dns/audit": {
+        get: {
+          summary: "Domain & email security audit ($0.01 USDC via x402)",
+          parameters: [{ name: "domain", in: "query", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Security audit JSON" }, "402": { description: "x402 Payment Required" } },
+        },
+      },
+      "/v1/web/extract": {
+        get: {
+          summary: "URL to clean Markdown & metadata ($0.01 USDC via x402)",
+          parameters: [{ name: "url", in: "query", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Extracted markdown & metadata" }, "402": { description: "x402 Payment Required" } },
+        },
+      },
+      "/v1/web/feed": {
+        get: {
+          summary: "RSS/Atom feed digest ($0.005 USDC via x402)",
+          parameters: [{ name: "url", in: "query", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Normalized feed items" }, "402": { description: "x402 Payment Required" } },
+        },
+      },
+      "/v1/crypto/balance": {
+        get: {
+          summary: "Base or Solana wallet balance snapshot ($0.005 USDC via x402)",
+          parameters: [
+            { name: "chain", in: "query", required: true, schema: { type: "string", enum: ["base", "solana"] } },
+            { name: "address", in: "query", required: true, schema: { type: "string" } },
+          ],
+          responses: { "200": { description: "Wallet balances" }, "402": { description: "x402 Payment Required" } },
+        },
+      },
+    },
+  };
+}
+
+export default {
+  async fetch(request) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders() });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const origin = url.origin;
+
+    try {
+      // Public & discovery routes
+      if (path === "/" || path === "") {
+        return new Response(renderLandingHtml(origin), {
+          status: 200,
+          headers: corsHeaders({ "Content-Type": "text/html; charset=utf-8" }),
+        });
+      }
+      if (path === "/health") {
+        return jsonResponse({ status: "ok", service: "agentkit-x402", timestamp: new Date().toISOString() });
+      }
+      if (path === "/.well-known/x402" || path === "/.well-known/x402.json") {
+        return jsonResponse(buildDiscoveryManifest(origin));
+      }
+      if (path === "/openapi.json") {
+        return jsonResponse(buildOpenApi(origin));
+      }
+      if (path === "/llms.txt") {
+        const text = [
+          "# AgentKit x402 Edge API",
+          `Base URL: ${origin}`,
+          "Payment: HTTP 402 (x402 v2) USDC on Base (eip155:8453) or Solana (solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp).",
+          `Facilitator: ${FACILITATOR_URL}`,
+          "",
+          "## Paid Endpoints",
+          `- GET ${origin}/v1/dns/audit?domain=example.com ($0.01 USDC) - SPF/DMARC/MX/CAA/DNSSEC security audit`,
+          `- GET ${origin}/v1/web/extract?url=https://example.com ($0.01 USDC) - Clean URL to Markdown + OpenGraph + JSON-LD`,
+          `- GET ${origin}/v1/web/feed?url=https://blog.cloudflare.com/rss/ ($0.005 USDC) - RSS/Atom feed JSON digest`,
+          `- GET ${origin}/v1/crypto/balance?chain=base&address=${PAY_TO_EVM} ($0.005 USDC) - Base/Solana live balance snapshot`,
+          "",
+          "## Free Endpoints",
+          `- GET ${origin}/v1/free/demo-audit - Live sample output of /v1/dns/audit for example.com`,
+          `- GET ${origin}/v1/free/edge-info - Edge request metadata & UTC time`,
+          `- GET ${origin}/.well-known/x402 - Machine-readable x402 discovery manifest`,
+        ].join("\n");
+        return new Response(text, { status: 200, headers: corsHeaders({ "Content-Type": "text/plain; charset=utf-8" }) });
+      }
+      if (path === "/v1/free/edge-info") {
+        return jsonResponse({
+          utc: new Date().toISOString(),
+          colo: request.cf?.colo || null,
+          country: request.cf?.country || null,
+          asn: request.cf?.asn || null,
+          ip: request.headers.get("CF-Connecting-IP") || null,
+        });
+      }
+      if (path === "/v1/free/demo-audit") {
+        const sample = await runDnsAudit("example.com");
+        return jsonResponse({ demo: true, note: "Use /v1/dns/audit?domain=<any> via x402 ($0.01 USDC) for any domain", result: sample });
+      }
+
+      // Paid x402 routes
+      if (ROUTES[path]) {
+        const gate = await verifyAndSettleX402(request, path);
+        if (!gate.ok) return gate.response;
+
+        let result;
+        if (path === "/v1/dns/audit") {
+          const domain = url.searchParams.get("domain");
+          if (!domain) return jsonResponse({ error: "Missing query parameter: domain" }, 400);
+          result = await runDnsAudit(domain);
+        } else if (path === "/v1/web/extract") {
+          let target = url.searchParams.get("url");
+          if (!target && request.method === "POST") {
+            const body = await request.json().catch(() => ({}));
+            target = body.url;
+          }
+          if (!target) return jsonResponse({ error: "Missing parameter: url" }, 400);
+          result = await runWebExtract(target);
+        } else if (path === "/v1/web/feed") {
+          const target = url.searchParams.get("url");
+          const limit = Math.min(30, Math.max(1, Number(url.searchParams.get("limit") || 15)));
+          if (!target) return jsonResponse({ error: "Missing query parameter: url" }, 400);
+          result = await runFeedDigest(target, limit);
+        } else if (path === "/v1/crypto/balance") {
+          const chain = url.searchParams.get("chain") || "base";
+          const addr = url.searchParams.get("address");
+          if (!addr) return jsonResponse({ error: "Missing query parameter: address" }, 400);
+          result = await runCryptoBalance(chain, addr);
+        }
+
+        return jsonResponse(result, 200, {
+          "PAYMENT-RESPONSE": gate.receiptHeader,
+          "X-PAYMENT-RESPONSE": gate.receiptHeader,
+        });
+      }
+
+      return jsonResponse({ error: "Not found", docs: `${origin}/`, discovery: `${origin}/.well-known/x402` }, 404);
+    } catch (err) {
+      return jsonResponse({ error: err?.message || "Internal error" }, 400);
+    }
+  },
+};
