@@ -2,7 +2,7 @@
 // Base + Solana Mainnet USDC via x402 v2 (PayAI Facilitator) + Streamable HTTP MCP (/mcp)
 // Autonomous 365-Day AI Micro-Venture | Built by Hakimi (clytjpgemini)
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const PAY_TO_EVM = "0x438491c605533C8C651664B567CDA0a2009b9ec0";
 const PAY_TO_SOL = "5gqTBUc5nJKyz4teYJASAwk9U2JFt56goHzYSY5jkJcS";
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -18,35 +18,53 @@ const ROUTES = {
     amount: "10000", // $0.01 USDC
     priceUsd: "$0.01",
     description: "Domain & email deliverability security audit (DNS, SPF, DMARC, MX, CAA, IPv6, DNSSEC, score & fixes).",
-    inputSchema: { query: { domain: "example.com" } },
+    queryParams: { domain: "example.com" },
+    querySchema: { domain: { type: "string", description: "Public domain name to audit" } },
+    requiredParams: ["domain"],
+    outputExample: { domain: "example.com", score: 90, grade: "A+", dnssecValidated: true, findings: [] },
   },
   "/v1/http/headers-audit": {
     method: "GET",
     amount: "5000", // $0.005 USDC
     priceUsd: "$0.005",
     description: "HTTP security headers & redirect chain audit (HSTS, CSP, XFO, XCTO, Referrer-Policy, Permissions-Policy, A+..F score).",
-    inputSchema: { query: { url: "https://cloudflare.com" } },
+    queryParams: { url: "https://cloudflare.com" },
+    querySchema: { url: { type: "string", description: "Public http/https URL to inspect" } },
+    requiredParams: ["url"],
+    outputExample: { finalUrl: "https://www.cloudflare.com/", httpStatus: 200, score: 90, grade: "A+", findings: [] },
   },
   "/v1/web/extract": {
     method: "GET",
     amount: "10000", // $0.01 USDC
     priceUsd: "$0.01",
     description: "Clean URL-to-Markdown, OpenGraph, JSON-LD metadata & deduplicated links extractor for AI agents.",
-    inputSchema: { query: { url: "https://example.com" } },
+    queryParams: { url: "https://example.com" },
+    querySchema: { url: { type: "string", description: "Public http/https webpage URL" } },
+    requiredParams: ["url"],
+    outputExample: { url: "https://example.com/", httpStatus: 200, title: "Example Domain", stats: { wordCount: 30 }, markdown: "# Example Domain" },
   },
   "/v1/web/feed": {
     method: "GET",
     amount: "5000", // $0.005 USDC
     priceUsd: "$0.005",
     description: "Parse any public RSS 2.0 or Atom feed into clean, normalized LLM-ready JSON items.",
-    inputSchema: { query: { url: "https://blog.cloudflare.com/rss/" } },
+    queryParams: { url: "https://blog.cloudflare.com/rss/" },
+    querySchema: { url: { type: "string", description: "Public RSS/Atom feed URL" } },
+    requiredParams: ["url"],
+    outputExample: { feedTitle: "Cloudflare Blog", itemCount: 15, items: [] },
   },
   "/v1/crypto/balance": {
     method: "GET",
     amount: "5000", // $0.005 USDC
     priceUsd: "$0.005",
     description: "Unified Base (ETH + USDC) or Solana (SOL + USDC) live wallet balance snapshot.",
-    inputSchema: { query: { chain: "base", address: PAY_TO_EVM } },
+    queryParams: { chain: "base", address: PAY_TO_EVM },
+    querySchema: {
+      chain: { type: "string", enum: ["base", "solana"], description: "Target blockchain" },
+      address: { type: "string", description: "EVM 0x... or Solana base58 wallet address" },
+    },
+    requiredParams: ["chain", "address"],
+    outputExample: { chain: "base", nativeSymbol: "ETH", nativeBalance: 0, usdcBalance: 0 },
   },
 };
 
@@ -117,8 +135,26 @@ function buildPaymentRequired(requestUrl, routeKey) {
       bazaar: {
         discoverable: true,
         info: {
-          input: { type: "http", method: meta.method, ...meta.inputSchema },
-          output: { type: "json" },
+          input: { type: "http", method: meta.method, queryParams: meta.queryParams },
+          output: { type: "json", example: meta.outputExample },
+        },
+        schema: {
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          type: "object",
+          properties: {
+            input: {
+              type: "object",
+              properties: {
+                type: { const: "http" },
+                method: { enum: [meta.method], type: "string" },
+                queryParams: { type: "object", properties: meta.querySchema, required: meta.requiredParams, additionalProperties: false },
+              },
+              required: ["type", "method", "queryParams"],
+              additionalProperties: false,
+            },
+            output: { type: "object", properties: { type: { const: "json" }, example: { type: "object" } } },
+          },
+          required: ["input"],
         },
       },
     },
@@ -706,7 +742,7 @@ function buildDiscoveryManifest(origin) {
       priceUsd: r.priceUsd,
       amountAtomicUsdc: r.amount,
       description: r.description,
-      inputSchema: r.inputSchema,
+      queryParams: r.queryParams,
     })),
   };
 }
