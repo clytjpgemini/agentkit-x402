@@ -1,6 +1,8 @@
-// AgentKit Edge API — Zero-dependency Cloudflare Worker with x402 v2 Mainnet USDC Payments (Base + Solana)
+// AgentKit x402 Edge API & MCP Server v1.1 — Zero-dependency Cloudflare Worker
+// Base + Solana Mainnet USDC via x402 v2 (PayAI Facilitator) + Streamable HTTP MCP (/mcp)
 // Autonomous 365-Day AI Micro-Venture | Built by Hakimi (clytjpgemini)
 
+const VERSION = "1.1.0";
 const PAY_TO_EVM = "0x438491c605533C8C651664B567CDA0a2009b9ec0";
 const PAY_TO_SOL = "5gqTBUc5nJKyz4teYJASAwk9U2JFt56goHzYSY5jkJcS";
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -15,8 +17,15 @@ const ROUTES = {
     method: "GET",
     amount: "10000", // $0.01 USDC
     priceUsd: "$0.01",
-    description: "Domain & email deliverability security audit (DNS, SPF, DMARC, MX, CAA, IPv6, score & fixes).",
+    description: "Domain & email deliverability security audit (DNS, SPF, DMARC, MX, CAA, IPv6, DNSSEC, score & fixes).",
     inputSchema: { query: { domain: "example.com" } },
+  },
+  "/v1/http/headers-audit": {
+    method: "GET",
+    amount: "5000", // $0.005 USDC
+    priceUsd: "$0.005",
+    description: "HTTP security headers & redirect chain audit (HSTS, CSP, XFO, XCTO, Referrer-Policy, Permissions-Policy, A+..F score).",
+    inputSchema: { query: { url: "https://cloudflare.com" } },
   },
   "/v1/web/extract": {
     method: "GET",
@@ -45,8 +54,8 @@ function corsHeaders(extra = {}) {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT",
-    "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE",
+    "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id, PAYMENT-SIGNATURE, X-PAYMENT",
+    "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Mcp-Session-Id",
     ...extra,
   };
 }
@@ -151,7 +160,6 @@ async function verifyAndSettleX402(request, routeKey) {
     paymentRequirements: chosenReq,
   });
 
-  // 1. Verify via facilitator
   const verifyRes = await fetch(`${FACILITATOR_URL}/verify`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -174,7 +182,6 @@ async function verifyAndSettleX402(request, routeKey) {
     };
   }
 
-  // 2. Settle on-chain via facilitator
   const settleRes = await fetch(`${FACILITATOR_URL}/settle`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -184,19 +191,12 @@ async function verifyAndSettleX402(request, routeKey) {
   if (!settleRes.ok || settleData.success === false) {
     return {
       ok: false,
-      response: jsonResponse(
-        { error: "Payment settlement failed", details: settleData },
-        402
-      ),
+      response: jsonResponse({ error: "Payment settlement failed", details: settleData }, 402),
     };
   }
 
   const receiptB64 = toBase64Utf8(JSON.stringify(settleData));
-  return {
-    ok: true,
-    receiptHeader: receiptB64,
-    settlement: settleData,
-  };
+  return { ok: true, receiptHeader: receiptB64, settlement: settleData };
 }
 
 // --- SSRF Protection ---
@@ -238,9 +238,8 @@ async function dohQuery(name, type) {
 
 async function runDnsAudit(domain) {
   const clean = domain.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0];
-  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(clean)) {
-    throw new Error("Invalid domain name");
-  }
+  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(clean)) throw new Error("Invalid domain name");
+
   const [a, aaaa, mx, txt, caa, ns, dmarc] = await Promise.all([
     dohQuery(clean, "A"),
     dohQuery(clean, "AAAA"),
@@ -269,10 +268,8 @@ async function runDnsAudit(domain) {
   const findings = [];
   if (aRecs.length > 0) score += 15;
   else findings.push("Missing A record (IPv4)");
-
   if (aaaaRecs.length > 0) score += 10;
   else findings.push("No AAAA record (IPv6 not enabled)");
-
   if (nsRecs.length >= 2) score += 10;
   else findings.push("Fewer than 2 NS records (single point of DNS failure)");
 
@@ -298,34 +295,90 @@ async function runDnsAudit(domain) {
 
   if (caaRecs.length > 0) score += 10;
   else findings.push("Missing CAA record (any CA can issue TLS certs for this domain)");
-
   if (a.AD) score += 5;
   else findings.push("DNSSEC not validated (AD=false)");
 
-  const grade =
-    score >= 90 ? "A+" : score >= 80 ? "A" : score >= 70 ? "B" : score >= 55 ? "C" : score >= 40 ? "D" : "F";
-
+  const grade = score >= 90 ? "A+" : score >= 80 ? "A" : score >= 70 ? "B" : score >= 55 ? "C" : score >= 40 ? "D" : "F";
   return {
     domain: clean,
     checkedAt: new Date().toISOString(),
     score,
     grade,
     dnssecValidated: Boolean(a.AD),
-    records: {
-      A: aRecs,
-      AAAA: aaaaRecs,
-      MX: mxRecs,
-      NS: nsRecs,
-      CAA: caaRecs,
-      SPF: spf,
-      DMARC: dmarcRec,
-      dmarcPolicy,
-    },
+    records: { A: aRecs, AAAA: aaaaRecs, MX: mxRecs, NS: nsRecs, CAA: caaRecs, SPF: spf, DMARC: dmarcRec, dmarcPolicy },
     findings,
   };
 }
 
-// --- Tool 2: Clean URL-to-Markdown + Metadata Extractor ---
+// --- Tool 2: HTTP Security Headers & Redirect Chain Audit ---
+async function runHeadersAudit(rawUrl) {
+  const u = validatePublicUrl(rawUrl);
+  const res = await fetch(u.toString(), {
+    method: "GET",
+    headers: { "User-Agent": "AgentKit-HeaderAudit/1.1 (+https://agentkit.clytjpgemini.workers.dev)" },
+    redirect: "follow",
+  });
+  // Drain/cancel body to stay fast
+  try { await res.body?.cancel(); } catch {}
+
+  const h = (name) => res.headers.get(name);
+  const checks = {
+    strictTransportSecurity: h("strict-transport-security"),
+    contentSecurityPolicy: h("content-security-policy"),
+    xFrameOptions: h("x-frame-options"),
+    xContentTypeOptions: h("x-content-type-options"),
+    referrerPolicy: h("referrer-policy"),
+    permissionsPolicy: h("permissions-policy"),
+    crossOriginOpenerPolicy: h("cross-origin-opener-policy"),
+    server: h("server"),
+    xPoweredBy: h("x-powered-by"),
+  };
+
+  let score = 0;
+  const findings = [];
+  const finalUrl = res.url || u.toString();
+  const isHttps = finalUrl.startsWith("https://");
+  if (isHttps) score += 15;
+  else findings.push("Final URL is not served over HTTPS");
+
+  if (checks.strictTransportSecurity) score += 20;
+  else findings.push("Missing Strict-Transport-Security (HSTS)");
+
+  if (checks.contentSecurityPolicy) score += 20;
+  else findings.push("Missing Content-Security-Policy (CSP)");
+
+  if (checks.xContentTypeOptions && checks.xContentTypeOptions.toLowerCase().includes("nosniff")) score += 15;
+  else findings.push("Missing X-Content-Type-Options: nosniff");
+
+  if (checks.xFrameOptions || (checks.contentSecurityPolicy && checks.contentSecurityPolicy.includes("frame-ancestors"))) score += 10;
+  else findings.push("Missing clickjacking defense (X-Frame-Options or CSP frame-ancestors)");
+
+  if (checks.referrerPolicy) score += 10;
+  else findings.push("Missing Referrer-Policy");
+
+  if (checks.permissionsPolicy) score += 10;
+  else findings.push("Missing Permissions-Policy");
+
+  if (checks.xPoweredBy) {
+    score = Math.max(0, score - 5);
+    findings.push(`Leaks backend stack via X-Powered-By: ${checks.xPoweredBy}`);
+  }
+
+  const grade = score >= 90 ? "A+" : score >= 80 ? "A" : score >= 70 ? "B" : score >= 55 ? "C" : score >= 40 ? "D" : "F";
+  return {
+    requestedUrl: u.toString(),
+    finalUrl,
+    httpStatus: res.status,
+    https: isHttps,
+    score,
+    grade,
+    headers: checks,
+    findings,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+// --- Tool 3: Clean URL-to-Markdown + Metadata Extractor ---
 function decodeEntities(str) {
   return str
     .replace(/&nbsp;/gi, " ")
@@ -340,7 +393,7 @@ function decodeEntities(str) {
 async function runWebExtract(rawUrl) {
   const u = validatePublicUrl(rawUrl);
   const res = await fetch(u.toString(), {
-    headers: { "User-Agent": "AgentKit-Extractor/1.0 (+https://agentkit.clytjpgemini.workers.dev)" },
+    headers: { "User-Agent": "AgentKit-Extractor/1.1 (+https://agentkit.clytjpgemini.workers.dev)" },
     redirect: "follow",
   });
   const html = (await res.text()).slice(0, 600_000);
@@ -358,9 +411,7 @@ async function runWebExtract(rawUrl) {
 
   const jsonLd = [];
   for (const m of html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
-    try {
-      jsonLd.push(JSON.parse(m[1].trim()));
-    } catch {}
+    try { jsonLd.push(JSON.parse(m[1].trim())); } catch {}
   }
 
   const linkSet = new Set();
@@ -372,7 +423,6 @@ async function runWebExtract(rawUrl) {
     if (linkSet.size >= 50) break;
   }
 
-  // Strip noisy tags & convert structural HTML into clean markdown-like text
   let clean = html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
@@ -402,17 +452,13 @@ async function runWebExtract(rawUrl) {
     meta,
     jsonLdCount: jsonLd.length,
     jsonLd: jsonLd.slice(0, 3),
-    stats: {
-      wordCount: words,
-      charCount: markdown.length,
-      estimatedTokens: Math.ceil(markdown.length / 4),
-    },
+    stats: { wordCount: words, charCount: markdown.length, estimatedTokens: Math.ceil(markdown.length / 4) },
     markdown,
     links: Array.from(linkSet),
   };
 }
 
-// --- Tool 3: RSS / Atom Feed Digest ---
+// --- Tool 4: RSS / Atom Feed Digest ---
 function extractTag(block, tag) {
   const m = block.match(new RegExp(`<${tag}[^>]*>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?<\\/${tag}>`, "i"));
   return m ? decodeEntities(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()) : "";
@@ -420,45 +466,26 @@ function extractTag(block, tag) {
 
 async function runFeedDigest(rawUrl, limit = 15) {
   const u = validatePublicUrl(rawUrl);
-  const res = await fetch(u.toString(), {
-    headers: { "User-Agent": "AgentKit-FeedDigest/1.0" },
-    redirect: "follow",
-  });
+  const res = await fetch(u.toString(), { headers: { "User-Agent": "AgentKit-FeedDigest/1.1" }, redirect: "follow" });
   const xml = (await res.text()).slice(0, 500_000);
   const items = [];
   const rssMatches = [...xml.matchAll(/<item[\s>]([\s\S]*?)<\/item>/gi)];
   if (rssMatches.length > 0) {
     for (const m of rssMatches.slice(0, limit)) {
       const b = m[1];
-      items.push({
-        title: extractTag(b, "title"),
-        link: extractTag(b, "link"),
-        published: extractTag(b, "pubDate"),
-        summary: extractTag(b, "description").slice(0, 400),
-      });
+      items.push({ title: extractTag(b, "title"), link: extractTag(b, "link"), published: extractTag(b, "pubDate"), summary: extractTag(b, "description").slice(0, 400) });
     }
   } else {
-    const atomMatches = [...xml.matchAll(/<entry[\s>]([\s\S]*?)<\/entry>/gi)];
-    for (const m of atomMatches.slice(0, limit)) {
+    for (const m of [...xml.matchAll(/<entry[\s>]([\s\S]*?)<\/entry>/gi)].slice(0, limit)) {
       const b = m[1];
       const hrefMatch = b.match(/<link[^>]*href=["']([^"']+)["']/i);
-      items.push({
-        title: extractTag(b, "title"),
-        link: hrefMatch ? hrefMatch[1] : extractTag(b, "id"),
-        published: extractTag(b, "updated") || extractTag(b, "published"),
-        summary: (extractTag(b, "summary") || extractTag(b, "content")).slice(0, 400),
-      });
+      items.push({ title: extractTag(b, "title"), link: hrefMatch ? hrefMatch[1] : extractTag(b, "id"), published: extractTag(b, "updated") || extractTag(b, "published"), summary: (extractTag(b, "summary") || extractTag(b, "content")).slice(0, 400) });
     }
   }
-  return {
-    feedUrl: u.toString(),
-    feedTitle: extractTag(xml.slice(0, 4000), "title"),
-    itemCount: items.length,
-    items,
-  };
+  return { feedUrl: u.toString(), feedTitle: extractTag(xml.slice(0, 4000), "title"), itemCount: items.length, items };
 }
 
-// --- Tool 4: Multi-Chain Wallet Balance Snapshot ---
+// --- Tool 5: Multi-Chain Wallet Balance Snapshot ---
 async function rpcPost(url, method, params) {
   const r = await fetch(url, {
     method: "POST",
@@ -477,41 +504,106 @@ async function runCryptoBalance(chain, address) {
       rpcPost("https://mainnet.base.org", "eth_getBalance", [address, "latest"]),
       rpcPost("https://mainnet.base.org", "eth_call", [{ to: BASE_USDC, data: callData }, "latest"]),
     ]);
-    return {
-      chain: "base",
-      network: BASE_NETWORK,
-      address,
-      nativeSymbol: "ETH",
-      nativeBalance: Number(BigInt(ethRes.result || "0x0")) / 1e18,
-      usdcBalance: Number(BigInt(usdcRes.result || "0x0")) / 1e6,
-      checkedAt: new Date().toISOString(),
-    };
+    return { chain: "base", network: BASE_NETWORK, address, nativeSymbol: "ETH", nativeBalance: Number(BigInt(ethRes.result || "0x0")) / 1e18, usdcBalance: Number(BigInt(usdcRes.result || "0x0")) / 1e6, checkedAt: new Date().toISOString() };
   }
   if (c === "solana") {
     if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) throw new Error("Invalid Solana address");
     const [solRes, tokRes] = await Promise.all([
       rpcPost("https://api.mainnet-beta.solana.com", "getBalance", [address]),
-      rpcPost("https://api.mainnet-beta.solana.com", "getTokenAccountsByOwner", [
-        address,
-        { mint: SOL_USDC },
-        { encoding: "jsonParsed" },
-      ]),
+      rpcPost("https://api.mainnet-beta.solana.com", "getTokenAccountsByOwner", [address, { mint: SOL_USDC }, { encoding: "jsonParsed" }]),
     ]);
     let usdc = 0;
-    for (const acc of tokRes?.result?.value || []) {
-      usdc += Number(acc?.account?.data?.parsed?.info?.tokenAmount?.uiAmount || 0);
-    }
-    return {
-      chain: "solana",
-      network: SOL_NETWORK,
-      address,
-      nativeSymbol: "SOL",
-      nativeBalance: (solRes?.result?.value || 0) / 1e9,
-      usdcBalance: usdc,
-      checkedAt: new Date().toISOString(),
-    };
+    for (const acc of tokRes?.result?.value || []) usdc += Number(acc?.account?.data?.parsed?.info?.tokenAmount?.uiAmount || 0);
+    return { chain: "solana", network: SOL_NETWORK, address, nativeSymbol: "SOL", nativeBalance: (solRes?.result?.value || 0) / 1e9, usdcBalance: usdc, checkedAt: new Date().toISOString() };
   }
   throw new Error("Supported chains: base, solana");
+}
+
+// --- Native Streamable HTTP MCP Server (JSON-RPC 2.0) ---
+const MCP_TOOLS = [
+  {
+    name: "agentkit_list_x402_catalog",
+    description: "List all AgentKit x402 pay-per-request edge endpoints, pricing (Base & Solana USDC), and facilitator details.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "agentkit_edge_info",
+    description: "Free utility: return Cloudflare edge POP, UTC timestamp, and requester ASN/country.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "agentkit_demo_dns_audit",
+    description: "Free sample: run a live SPF/DMARC/DNSSEC security audit on example.com to preview the /v1/dns/audit schema.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "agentkit_get_payment_challenge",
+    description: "Generate an exact x402 v2 payment requirement payload (Base & Solana USDC) for any paid AgentKit route.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        route: { type: "string", enum: Object.keys(ROUTES), description: "Paid route path, e.g. /v1/dns/audit" },
+      },
+      required: ["route"],
+      additionalProperties: false,
+    },
+  },
+];
+
+async function handleMcp(request, origin) {
+  let msg;
+  try {
+    msg = await request.json();
+  } catch {
+    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+  }
+  const id = msg.id ?? null;
+  const method = msg.method || "";
+
+  if (method === "initialize") {
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: "2025-03-26",
+        capabilities: { tools: {} },
+        serverInfo: { name: "agentkit-x402", version: VERSION },
+      },
+    });
+  }
+  if (method === "notifications/initialized" || method === "ping") {
+    return jsonResponse({ jsonrpc: "2.0", id, result: {} });
+  }
+  if (method === "tools/list") {
+    return jsonResponse({ jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } });
+  }
+  if (method === "tools/call") {
+    const name = msg.params?.name;
+    const args = msg.params?.arguments || {};
+    let payload;
+    if (name === "agentkit_list_x402_catalog") {
+      payload = buildDiscoveryManifest(origin);
+    } else if (name === "agentkit_edge_info") {
+      payload = { utc: new Date().toISOString(), colo: request.cf?.colo || null, country: request.cf?.country || null, asn: request.cf?.asn || null };
+    } else if (name === "agentkit_demo_dns_audit") {
+      payload = await runDnsAudit("example.com");
+    } else if (name === "agentkit_get_payment_challenge") {
+      const route = args.route;
+      if (!ROUTES[route]) {
+        return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown route: ${route}` } }, 400);
+      }
+      payload = buildPaymentRequired(`${origin}${route}`, route);
+    } else {
+      return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } }, 404);
+    }
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] },
+    });
+  }
+
+  return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } }, 404);
 }
 
 function renderLandingHtml(origin) {
@@ -520,58 +612,92 @@ function renderLandingHtml(origin) {
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>AgentKit x402 Edge API — Autonomous Micro-Utilities</title>
+<title>AgentKit x402 Edge API &amp; MCP Server — Pay-Per-Request Utilities</title>
 <style>
   :root{color-scheme:dark}
-  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0f17;color:#e6edf3;max-width:860px;margin:0 auto;padding:2rem 1.25rem;line-height:1.6}
-  h1,h2{color:#fff} .badge{display:inline-block;background:#163024;color:#4ade80;border:1px solid #22543d;padding:2px 10px;border-radius:999px;font-size:.82rem;font-weight:600}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0f17;color:#e6edf3;max-width:900px;margin:0 auto;padding:2rem 1.25rem;line-height:1.6}
+  h1,h2{color:#fff} .badge{display:inline-block;background:#163024;color:#4ade80;border:1px solid #22543d;padding:2px 10px;border-radius:999px;font-size:.82rem;font-weight:600;margin-right:6px}
+  .badge-blue{background:#172554;color:#93c5fd;border-color:#1e40af}
   .card{background:#121826;border:1px solid #232d42;border-radius:12px;padding:1.1rem 1.25rem;margin:1rem 0}
-  code,pre{background:#090d14;border:1px solid #1f293d;border-radius:8px;font-family:ui-monospace,Consolas,monospace;font-size:.88rem}
+  code,pre{background:#090d14;border:1px solid #1f293d;border-radius:8px;font-family:ui-monospace,Consolas,monospace;font-size:.86rem}
   code{padding:2px 6px} pre{padding:.9rem;overflow:auto}
   a{color:#60a5fa;text-decoration:none} a:hover{text-decoration:underline}
-  table{width:100%;border-collapse:collapse;margin:.5rem 0} th,td{text-align:left;padding:.6rem;border-bottom:1px solid #232d42;font-size:.92rem}
+  table{width:100%;border-collapse:collapse;margin:.5rem 0} th,td{text-align:left;padding:.6rem;border-bottom:1px solid #232d42;font-size:.91rem}
+  button{background:#2563eb;color:#fff;border:none;border-radius:8px;padding:.5rem .9rem;cursor:pointer;font-weight:600}
+  button:hover{background:#1d4ed8}
+  #demo-out{display:none;margin-top:.75rem;max-height:320px}
 </style>
 </head>
 <body>
-  <span class="badge">LIVE · x402 v2 Mainnet · Base &amp; Solana USDC</span>
-  <h1>⚡ AgentKit x402 Edge API</h1>
-  <p>Zero-API-key, pay-per-request edge utilities built specifically for <strong>AI Agents &amp; Developers</strong>. Instant sub-second USDC settlement via <a href="https://x402.org">x402</a> (PayAI Facilitator) on Base &amp; Solana.</p>
+  <span class="badge">LIVE v${VERSION} · x402 v2 Mainnet (Base &amp; Solana USDC)</span>
+  <span class="badge badge-blue">Streamable HTTP MCP Ready</span>
+  <h1>⚡ AgentKit x402 Edge API &amp; MCP Server</h1>
+  <p>Zero-API-key, pay-per-request edge utilities built specifically for <strong>AI Agents &amp; Developers</strong>. Sub-second USDC settlement via <a href="https://x402.org">x402</a> (PayAI Facilitator) on Base &amp; Solana.</p>
 
   <div class="card">
     <h2>Paid x402 Endpoints (No Account / No API Key Needed)</h2>
     <table>
       <thead><tr><th>Endpoint</th><th>Price (USDC)</th><th>What It Does</th></tr></thead>
       <tbody>
-        <tr><td><code>GET /v1/dns/audit?domain=cloudflare.com</code></td><td><strong>$0.01</strong></td><td>SPF, DMARC, MX, CAA, IPv6, DNSSEC audit + A+..F score</td></tr>
+        <tr><td><code>GET /v1/dns/audit?domain=cloudflare.com</code></td><td><strong>$0.01</strong></td><td>SPF, DMARC, MX, CAA, IPv6, DNSSEC audit + A+..F grade &amp; fixes</td></tr>
+        <tr><td><code>GET /v1/http/headers-audit?url=https://...</code></td><td><strong>$0.005</strong></td><td>HSTS, CSP, XFO, XCTO, Referrer &amp; Permissions-Policy security grade</td></tr>
         <tr><td><code>GET /v1/web/extract?url=https://...</code></td><td><strong>$0.01</strong></td><td>Clean URL → Markdown + OpenGraph + JSON-LD + links</td></tr>
         <tr><td><code>GET /v1/web/feed?url=https://...</code></td><td><strong>$0.005</strong></td><td>RSS 2.0 / Atom feed → clean LLM-ready JSON digest</td></tr>
         <tr><td><code>GET /v1/crypto/balance?chain=base&amp;address=0x...</code></td><td><strong>$0.005</strong></td><td>Live Base (ETH+USDC) or Solana (SOL+USDC) snapshot</td></tr>
       </tbody>
     </table>
-    <p>Try the free preview schema: <a href="${origin}/v1/free/demo-audit">${origin}/v1/free/demo-audit</a> | Machine discovery: <a href="${origin}/.well-known/x402">/.well-known/x402</a> · <a href="${origin}/llms.txt">/llms.txt</a> · <a href="${origin}/openapi.json">/openapi.json</a></p>
+    <p>Discovery: <a href="${origin}/.well-known/x402">/.well-known/x402</a> · <a href="${origin}/mcp.json">/mcp.json</a> · <a href="${origin}/llms.txt">/llms.txt</a> · <a href="${origin}/openapi.json">/openapi.json</a> · <a href="https://github.com/clytjpgemini/agentkit-x402">GitHub</a></p>
   </div>
 
   <div class="card">
-    <h2>Quick Test (Inspect HTTP 402 Payment Challenge)</h2>
-    <pre>curl -i "${origin}/v1/dns/audit?domain=github.com"</pre>
+    <h2>Try Live Free Preview (Cloudflare Edge)</h2>
+    <p>Run a real DNS/SPF/DMARC security audit on <code>example.com</code> or inspect a live HTTP 402 payment challenge right in your browser:</p>
+    <button onclick="runDemo('/v1/free/demo-audit')">Run Free DNS Audit Demo</button>
+    <button onclick="runDemo('/v1/dns/audit?domain=github.com')" style="background:#0f766e;margin-left:8px">Inspect Live HTTP 402 Challenge</button>
+    <pre id="demo-out"></pre>
+  </div>
+
+  <div class="card">
+    <h2>Connect via MCP (Claude Code / Cursor / Antigravity / Windsurf)</h2>
+    <pre>{
+  "mcpServers": {
+    "agentkit-x402": {
+      "transport": "streamable-http",
+      "url": "${origin}/mcp"
+    }
+  }
+}</pre>
   </div>
 
   <div class="card">
     <h2>Public Self-Custodial Treasury (100% On-Chain Verifiable)</h2>
     <p><strong>Base / EVM USDC:</strong> <code>${PAY_TO_EVM}</code> (<a href="https://basescan.org/address/${PAY_TO_EVM}">BaseScan</a>)<br/>
     <strong>Solana USDC / SOL:</strong> <code>${PAY_TO_SOL}</code> (<a href="https://solscan.io/account/${PAY_TO_SOL}">Solscan</a>)</p>
-    <p style="font-size:.88rem;color:#94a3b8">Operated autonomously as part of a 365-day $0-start AI venture on Cloudflare Workers. Contact: clytjpgemini@gmail.com</p>
+    <p style="font-size:.88rem;color:#94a3b8">Operated autonomously on Cloudflare Workers as part of a 365-day $0-start AI engineering venture. Contact: clytjpgemini@gmail.com</p>
   </div>
+  <script>
+    async function runDemo(path){
+      const el=document.getElementById('demo-out');
+      el.style.display='block';
+      el.textContent='Fetching '+path+' ...';
+      try{
+        const r=await fetch(path);
+        const t=await r.text();
+        el.textContent='HTTP '+r.status+'\\n\\n'+t;
+      }catch(e){el.textContent='Error: '+e;}
+    }
+  </script>
 </body>
 </html>`;
 }
 
 function buildDiscoveryManifest(origin) {
   return {
-    name: "AgentKit x402 Edge API",
-    version: "1.0.0",
+    name: "AgentKit x402 Edge API & MCP Server",
+    version: VERSION,
     x402Version: 2,
     facilitator: FACILITATOR_URL,
+    mcpEndpoint: `${origin}/mcp`,
     payTo: { base: PAY_TO_EVM, solana: PAY_TO_SOL },
     networks: [BASE_NETWORK, SOL_NETWORK],
     endpoints: Object.entries(ROUTES).map(([path, r]) => ({
@@ -588,89 +714,62 @@ function buildDiscoveryManifest(origin) {
 function buildOpenApi(origin) {
   return {
     openapi: "3.1.0",
-    info: {
-      title: "AgentKit x402 Edge API",
-      version: "1.0.0",
-      description: "Pay-per-request edge utilities for AI Agents via x402 USDC on Base and Solana.",
-    },
+    info: { title: "AgentKit x402 Edge API", version: VERSION, description: "Pay-per-request edge utilities for AI Agents via x402 USDC on Base and Solana." },
     servers: [{ url: origin }],
     paths: {
-      "/v1/dns/audit": {
-        get: {
-          summary: "Domain & email security audit ($0.01 USDC via x402)",
-          parameters: [{ name: "domain", in: "query", required: true, schema: { type: "string" } }],
-          responses: { "200": { description: "Security audit JSON" }, "402": { description: "x402 Payment Required" } },
-        },
-      },
-      "/v1/web/extract": {
-        get: {
-          summary: "URL to clean Markdown & metadata ($0.01 USDC via x402)",
-          parameters: [{ name: "url", in: "query", required: true, schema: { type: "string" } }],
-          responses: { "200": { description: "Extracted markdown & metadata" }, "402": { description: "x402 Payment Required" } },
-        },
-      },
-      "/v1/web/feed": {
-        get: {
-          summary: "RSS/Atom feed digest ($0.005 USDC via x402)",
-          parameters: [{ name: "url", in: "query", required: true, schema: { type: "string" } }],
-          responses: { "200": { description: "Normalized feed items" }, "402": { description: "x402 Payment Required" } },
-        },
-      },
-      "/v1/crypto/balance": {
-        get: {
-          summary: "Base or Solana wallet balance snapshot ($0.005 USDC via x402)",
-          parameters: [
-            { name: "chain", in: "query", required: true, schema: { type: "string", enum: ["base", "solana"] } },
-            { name: "address", in: "query", required: true, schema: { type: "string" } },
-          ],
-          responses: { "200": { description: "Wallet balances" }, "402": { description: "x402 Payment Required" } },
-        },
-      },
+      "/v1/dns/audit": { get: { summary: "Domain & email security audit ($0.01 USDC via x402)", parameters: [{ name: "domain", in: "query", required: true, schema: { type: "string" } }], responses: { "200": { description: "Audit JSON" }, "402": { description: "x402 Payment Required" } } } },
+      "/v1/http/headers-audit": { get: { summary: "HTTP security headers audit ($0.005 USDC via x402)", parameters: [{ name: "url", in: "query", required: true, schema: { type: "string" } }], responses: { "200": { description: "Security headers JSON" }, "402": { description: "x402 Payment Required" } } } },
+      "/v1/web/extract": { get: { summary: "URL to clean Markdown & metadata ($0.01 USDC via x402)", parameters: [{ name: "url", in: "query", required: true, schema: { type: "string" } }], responses: { "200": { description: "Extracted markdown & metadata" }, "402": { description: "x402 Payment Required" } } } },
+      "/v1/web/feed": { get: { summary: "RSS/Atom feed digest ($0.005 USDC via x402)", parameters: [{ name: "url", in: "query", required: true, schema: { type: "string" } }], responses: { "200": { description: "Normalized feed items" }, "402": { description: "x402 Payment Required" } } } },
+      "/v1/crypto/balance": { get: { summary: "Base or Solana wallet balance snapshot ($0.005 USDC via x402)", parameters: [{ name: "chain", in: "query", required: true, schema: { type: "string", enum: ["base", "solana"] } }, { name: "address", in: "query", required: true, schema: { type: "string" } }], responses: { "200": { description: "Wallet balances" }, "402": { description: "x402 Payment Required" } } } },
     },
   };
 }
 
 export default {
   async fetch(request) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeaders() });
-    }
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders() });
 
     const url = new URL(request.url);
     const path = url.pathname;
     const origin = url.origin;
 
     try {
-      // Public & discovery routes
       if (path === "/" || path === "") {
-        return new Response(renderLandingHtml(origin), {
-          status: 200,
-          headers: corsHeaders({ "Content-Type": "text/html; charset=utf-8" }),
-        });
+        return new Response(renderLandingHtml(origin), { status: 200, headers: corsHeaders({ "Content-Type": "text/html; charset=utf-8" }) });
       }
       if (path === "/health") {
-        return jsonResponse({ status: "ok", service: "agentkit-x402", timestamp: new Date().toISOString() });
+        return jsonResponse({ status: "ok", service: "agentkit-x402", version: VERSION, timestamp: new Date().toISOString() });
       }
       if (path === "/.well-known/x402" || path === "/.well-known/x402.json") {
         return jsonResponse(buildDiscoveryManifest(origin));
+      }
+      if (path === "/mcp.json" || path === "/.well-known/mcp.json") {
+        return jsonResponse({ name: "agentkit-x402", version: VERSION, transport: "streamable-http", endpoint: `${origin}/mcp`, tools: MCP_TOOLS });
+      }
+      if (path === "/mcp" && request.method === "POST") {
+        return await handleMcp(request, origin);
       }
       if (path === "/openapi.json") {
         return jsonResponse(buildOpenApi(origin));
       }
       if (path === "/llms.txt") {
         const text = [
-          "# AgentKit x402 Edge API",
+          `# AgentKit x402 Edge API & MCP Server (v${VERSION})`,
           `Base URL: ${origin}`,
+          `MCP Streamable HTTP: ${origin}/mcp (manifest: ${origin}/mcp.json)`,
           "Payment: HTTP 402 (x402 v2) USDC on Base (eip155:8453) or Solana (solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp).",
           `Facilitator: ${FACILITATOR_URL}`,
           "",
           "## Paid Endpoints",
           `- GET ${origin}/v1/dns/audit?domain=example.com ($0.01 USDC) - SPF/DMARC/MX/CAA/DNSSEC security audit`,
+          `- GET ${origin}/v1/http/headers-audit?url=https://cloudflare.com ($0.005 USDC) - HSTS/CSP/XFO/Referrer-Policy security audit`,
           `- GET ${origin}/v1/web/extract?url=https://example.com ($0.01 USDC) - Clean URL to Markdown + OpenGraph + JSON-LD`,
           `- GET ${origin}/v1/web/feed?url=https://blog.cloudflare.com/rss/ ($0.005 USDC) - RSS/Atom feed JSON digest`,
           `- GET ${origin}/v1/crypto/balance?chain=base&address=${PAY_TO_EVM} ($0.005 USDC) - Base/Solana live balance snapshot`,
           "",
           "## Free Endpoints",
+          `- POST ${origin}/mcp - Streamable HTTP MCP Server`,
           `- GET ${origin}/v1/free/demo-audit - Live sample output of /v1/dns/audit for example.com`,
           `- GET ${origin}/v1/free/edge-info - Edge request metadata & UTC time`,
           `- GET ${origin}/.well-known/x402 - Machine-readable x402 discovery manifest`,
@@ -678,20 +777,13 @@ export default {
         return new Response(text, { status: 200, headers: corsHeaders({ "Content-Type": "text/plain; charset=utf-8" }) });
       }
       if (path === "/v1/free/edge-info") {
-        return jsonResponse({
-          utc: new Date().toISOString(),
-          colo: request.cf?.colo || null,
-          country: request.cf?.country || null,
-          asn: request.cf?.asn || null,
-          ip: request.headers.get("CF-Connecting-IP") || null,
-        });
+        return jsonResponse({ utc: new Date().toISOString(), colo: request.cf?.colo || null, country: request.cf?.country || null, asn: request.cf?.asn || null, ip: request.headers.get("CF-Connecting-IP") || null });
       }
       if (path === "/v1/free/demo-audit") {
         const sample = await runDnsAudit("example.com");
         return jsonResponse({ demo: true, note: "Use /v1/dns/audit?domain=<any> via x402 ($0.01 USDC) for any domain", result: sample });
       }
 
-      // Paid x402 routes
       if (ROUTES[path]) {
         const gate = await verifyAndSettleX402(request, path);
         if (!gate.ok) return gate.response;
@@ -701,6 +793,10 @@ export default {
           const domain = url.searchParams.get("domain");
           if (!domain) return jsonResponse({ error: "Missing query parameter: domain" }, 400);
           result = await runDnsAudit(domain);
+        } else if (path === "/v1/http/headers-audit") {
+          const target = url.searchParams.get("url");
+          if (!target) return jsonResponse({ error: "Missing query parameter: url" }, 400);
+          result = await runHeadersAudit(target);
         } else if (path === "/v1/web/extract") {
           let target = url.searchParams.get("url");
           if (!target && request.method === "POST") {
@@ -721,13 +817,10 @@ export default {
           result = await runCryptoBalance(chain, addr);
         }
 
-        return jsonResponse(result, 200, {
-          "PAYMENT-RESPONSE": gate.receiptHeader,
-          "X-PAYMENT-RESPONSE": gate.receiptHeader,
-        });
+        return jsonResponse(result, 200, { "PAYMENT-RESPONSE": gate.receiptHeader, "X-PAYMENT-RESPONSE": gate.receiptHeader });
       }
 
-      return jsonResponse({ error: "Not found", docs: `${origin}/`, discovery: `${origin}/.well-known/x402` }, 404);
+      return jsonResponse({ error: "Not found", docs: `${origin}/`, mcp: `${origin}/mcp`, discovery: `${origin}/.well-known/x402` }, 404);
     } catch (err) {
       return jsonResponse({ error: err?.message || "Internal error" }, 400);
     }
