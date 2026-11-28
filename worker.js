@@ -161,7 +161,7 @@ function buildPaymentRequired(requestUrl, routeKey) {
   };
 }
 
-async function verifyAndSettleX402(request, routeKey) {
+async function verifyX402(request, routeKey) {
   const rawHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
   const paymentRequired = buildPaymentRequired(request.url, routeKey);
 
@@ -218,21 +218,20 @@ async function verifyAndSettleX402(request, routeKey) {
     };
   }
 
+  return { ok: true, settleBody: body };
+}
+
+async function settleX402(settleBody) {
   const settleRes = await fetch(`${FACILITATOR_URL}/settle`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body,
+    body: settleBody,
   });
   const settleData = await settleRes.json().catch(() => ({}));
   if (!settleRes.ok || settleData.success === false) {
-    return {
-      ok: false,
-      response: jsonResponse({ error: "Payment settlement failed", details: settleData }, 402),
-    };
+    return { ok: false, response: jsonResponse({ error: "Payment settlement failed", details: settleData }, 402) };
   }
-
-  const receiptB64 = toBase64Utf8(JSON.stringify(settleData));
-  return { ok: true, receiptHeader: receiptB64, settlement: settleData };
+  return { ok: true, receiptHeader: toBase64Utf8(JSON.stringify(settleData)) };
 }
 
 // --- SSRF Protection ---
@@ -821,7 +820,7 @@ export default {
       }
 
       if (ROUTES[path]) {
-        const gate = await verifyAndSettleX402(request, path);
+        const gate = await verifyX402(request, path);
         if (!gate.ok) return gate.response;
 
         let result;
@@ -853,7 +852,9 @@ export default {
           result = await runCryptoBalance(chain, addr);
         }
 
-        return jsonResponse(result, 200, { "PAYMENT-RESPONSE": gate.receiptHeader, "X-PAYMENT-RESPONSE": gate.receiptHeader });
+        const settled = await settleX402(gate.settleBody);
+        if (!settled.ok) return settled.response;
+        return jsonResponse(result, 200, { "PAYMENT-RESPONSE": settled.receiptHeader, "X-PAYMENT-RESPONSE": settled.receiptHeader });
       }
 
       return jsonResponse({ error: "Not found", docs: `${origin}/`, mcp: `${origin}/mcp`, discovery: `${origin}/.well-known/x402` }, 404);
