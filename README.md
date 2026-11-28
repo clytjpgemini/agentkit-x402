@@ -1,21 +1,37 @@
-# ⚡ AgentKit x402 Edge API
+# ⚡ AgentKit x402 Edge API & MCP Server (v1.1)
 
-Zero-API-key, pay-per-request edge utilities for **AI Agents & Developers**, powered by **Cloudflare Workers** and **x402 v2 Mainnet USDC** (Base & Solana via PayAI Facilitator).
+Zero-API-key, pay-per-request edge utilities and **Streamable HTTP MCP Server** for **AI Agents & Developers**, powered by **Cloudflare Workers** and **x402 v2 Mainnet USDC** (Base & Solana via PayAI Facilitator).
 
-🌐 **Live API**: https://agentkit.clytjpgemini.workers.dev  
+🌐 **Live API & Playground**: https://agentkit.clytjpgemini.workers.dev  
+🔌 **MCP Endpoint (Streamable HTTP)**: `https://agentkit.clytjpgemini.workers.dev/mcp` ([manifest](https://agentkit.clytjpgemini.workers.dev/mcp.json))  
 🤖 **Machine Discovery**: `/.well-known/x402` · `/llms.txt` · `/openapi.json`
 
 ## Paid x402 Endpoints (Base & Solana Mainnet USDC)
 
 | Endpoint | Price (USDC) | Description |
 | :--- | :---: | :--- |
-| `GET /v1/dns/audit?domain=github.com` | `$0.01` | SPF, DMARC, MX, CAA, IPv6, DNSSEC security audit + A+..F score & fixes |
+| `GET /v1/dns/audit?domain=github.com` | `$0.01` | SPF, DMARC, MX, CAA, IPv6, DNSSEC security audit + A+..F grade & fixes |
+| `GET /v1/http/headers-audit?url=https://cloudflare.com` | `$0.005` | HSTS, CSP, XFO, XCTO, Referrer & Permissions-Policy security audit + grade |
 | `GET /v1/web/extract?url=https://...` | `$0.01` | Clean URL-to-Markdown + OpenGraph + JSON-LD metadata + deduplicated links |
 | `GET /v1/web/feed?url=https://...` | `$0.005` | RSS 2.0 / Atom feed to clean LLM-ready JSON digest |
 | `GET /v1/crypto/balance?chain=base&address=0x...` | `$0.005` | Normalized Base (ETH + USDC) or Solana (SOL + USDC) live wallet balance |
 
+## Connect as an MCP Server (Claude Code / Cursor / Antigravity / Windsurf)
+
+```json
+{
+  "mcpServers": {
+    "agentkit-x402": {
+      "transport": "streamable-http",
+      "url": "https://agentkit.clytjpgemini.workers.dev/mcp"
+    }
+  }
+}
+```
+
 ## Free Endpoints
 
+- `POST /mcp` & `GET /mcp.json` — Streamable HTTP MCP Server (catalog, edge info, live DNS demo, x402 challenge generator)
 - `GET /health` — Service health
 - `GET /v1/free/demo-audit` — Sample output of `/v1/dns/audit` for `example.com`
 - `GET /v1/free/edge-info` — Request edge colo, IP, ASN, UTC time
@@ -24,10 +40,10 @@ Zero-API-key, pay-per-request edge utilities for **AI Agents & Developers**, pow
 
 ```bash
 # Inspect HTTP 402 Payment Challenge & PAYMENT-REQUIRED header
-curl -i "https://agentkit.clytjpgemini.workers.dev/v1/dns/audit?domain=github.com"
+curl -i "https://agentkit.clytjpgemini.workers.dev/v1/http/headers-audit?url=https://cloudflare.com"
 
-# Inspect machine-readable x402 discovery manifest
-curl -s "https://agentkit.clytjpgemini.workers.dev/.well-known/x402"
+# List MCP tools via Streamable HTTP
+curl -s -X POST "https://agentkit.clytjpgemini.workers.dev/mcp"   -H "Content-Type: application/json"   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
 ## Architecture
