@@ -1,16 +1,17 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.clytjpgemini/agentkit-x402",
-  "description": "Zero-dependency Cloudflare Workers remote MCP server and x402 v2 edge API (DNS/SPF/DMARC audits, HTTP security header audits, URL-to-Markdown, RSS digest, Base/Solana balances).",
-  "status": "active",
-  "version": "1.1.0",
+  "title": "AgentKit x402 Edge API & MCP",
+  "description": "Edge MCP utilities: DNS/SPF/DMARC audits, HTTP security headers, URL-to-Markdown, RSS & balances.",
+  "version": "1.2.0",
+  "websiteUrl": "https://agentkit.clytjpgemini.workers.dev/",
   "repository": {
     "url": "https://github.com/clytjpgemini/agentkit-x402",
     "source": "github"
   },
   "remotes": [
     {
-      "transport_type": "streamable-http",
+      "type": "streamable-http",
       "url": "https://agentkit.clytjpgemini.workers.dev/mcp"
     }
   ]
