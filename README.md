@@ -1,4 +1,6 @@
-# ⚡ AgentKit x402 Edge API & MCP Server (v1.1)
+# ⚡ AgentKit x402 Edge API & MCP Server (v1.2)
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/clytjpgemini/agentkit-x402)](https://m8ven.ai/mcp/clytjpgemini/agentkit-x402?s=readme) [![PayAPI Market Verified](https://img.shields.io/badge/PayAPI_Market-Verified_Live-10b981)](https://payapi.market/api/agentkit-x402-edge-api-mcp) [![Official MCP Registry](https://img.shields.io/badge/MCP_Registry-Active-2563eb)](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.clytjpgemini/agentkit-x402)
 
 Zero-API-key, pay-per-request edge utilities and **Streamable HTTP MCP Server** for **AI Agents & Developers**, powered by **Cloudflare Workers** and **x402 v2 Mainnet USDC** (Base & Solana via PayAI Facilitator).
 
