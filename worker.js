@@ -2,7 +2,8 @@
 // Base + Solana Mainnet USDC via x402 v2 (PayAI Facilitator) + Streamable HTTP MCP (/mcp)
 // Autonomous 365-Day AI Micro-Venture | Built by Hakimi (clytjpgemini)
 
-const VERSION = "1.2.0";
+const VERSION = "1.2.2";
+const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2563eb"/><stop offset="100%" stop-color="#10b981"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#0b0f17"/><rect x="3" y="3" width="58" height="58" rx="12" fill="none" stroke="url(#g)" stroke-width="3"/><path d="M36 12L17 36h13l-2 16 19-24H34l2-16z" fill="url(#g)"/></svg>`;
 const PAY_TO_EVM = "0x438491c605533C8C651664B567CDA0a2009b9ec0";
 const PAY_TO_SOL = "5gqTBUc5nJKyz4teYJASAwk9U2JFt56goHzYSY5jkJcS";
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -572,21 +573,28 @@ async function runCryptoBalance(chain, address) {
 const MCP_TOOLS = [
   {
     name: "agentkit_list_x402_catalog",
+    title: "List x402 API Catalog",
     description: "List all AgentKit x402 pay-per-request edge endpoints, pricing (Base & Solana USDC), and facilitator details.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { title: "List x402 API Catalog", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "agentkit_edge_info",
+    title: "Cloudflare Edge Info",
     description: "Free utility: return Cloudflare edge POP, UTC timestamp, and requester ASN/country.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { title: "Cloudflare Edge Info", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "agentkit_demo_dns_audit",
+    title: "Demo DNS & Email Security Audit",
     description: "Free sample: run a live SPF/DMARC/DNSSEC security audit on example.com to preview the /v1/dns/audit schema.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { title: "Demo DNS & Email Security Audit", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   {
     name: "agentkit_get_payment_challenge",
+    title: "Generate x402 Payment Challenge",
     description: "Generate an exact x402 v2 payment requirement payload (Base & Solana USDC) for any paid AgentKit route.",
     inputSchema: {
       type: "object",
@@ -596,6 +604,7 @@ const MCP_TOOLS = [
       required: ["route"],
       additionalProperties: false,
     },
+    annotations: { title: "Generate x402 Payment Challenge", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ];
 
@@ -610,17 +619,31 @@ async function handleMcp(request, origin) {
   const method = msg.method || "";
 
   if (method === "initialize") {
+    const reqVer = msg.params?.protocolVersion;
+    const supported = ["2025-03-26", "2025-06-18", "2025-11-25"];
+    const protocolVersion = supported.includes(reqVer) ? reqVer : "2025-03-26";
     return jsonResponse({
       jsonrpc: "2.0",
       id,
       result: {
-        protocolVersion: "2025-03-26",
+        protocolVersion,
         capabilities: { tools: {} },
-        serverInfo: { name: "agentkit-x402", version: VERSION },
+        serverInfo: {
+          name: "agentkit-x402",
+          title: "AgentKit x402 Edge API & MCP",
+          version: VERSION,
+          websiteUrl: `${origin}/`,
+          icons: [{ src: `${origin}/icon.svg`, mimeType: "image/svg+xml", sizes: ["any"] }],
+        },
+        instructions: "Use agentkit_list_x402_catalog to inspect paid Base/Solana USDC x402 edge utilities (DNS audit, HTTP headers audit, URL-to-Markdown, RSS digest, wallet balances), agentkit_demo_dns_audit for a live sample, or agentkit_get_payment_challenge to build an x402 v2 payment header.",
       },
     });
   }
-  if (method === "notifications/initialized" || method === "ping") {
+  if (method === "notifications/initialized") {
+    if (msg.id === undefined) return new Response(null, { status: 202, headers: corsHeaders() });
+    return jsonResponse({ jsonrpc: "2.0", id, result: {} });
+  }
+  if (method === "ping") {
     return jsonResponse({ jsonrpc: "2.0", id, result: {} });
   }
   if (method === "tools/list") {
@@ -749,6 +772,7 @@ function buildDiscoveryManifest(origin) {
     mcpEndpoint: `${origin}/mcp`,
     payTo: { base: PAY_TO_EVM, solana: PAY_TO_SOL },
     networks: [BASE_NETWORK, SOL_NETWORK],
+    resources: Object.entries(ROUTES).map(([path, r]) => `${r.method} ${origin}${path}`),
     endpoints: Object.entries(ROUTES).map(([path, r]) => ({
       url: `${origin}${path}`,
       method: r.method,
@@ -790,14 +814,18 @@ export default {
       if (path === "/health") {
         return jsonResponse({ status: "ok", service: "agentkit-x402", version: VERSION, timestamp: new Date().toISOString() });
       }
+      if (path === "/icon.svg") {
+        return new Response(ICON_SVG, { status: 200, headers: corsHeaders({ "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "public, max-age=86400" }) });
+      }
       if (path === "/.well-known/x402" || path === "/.well-known/x402.json") {
         return jsonResponse(buildDiscoveryManifest(origin));
       }
       if (path === "/mcp.json" || path === "/.well-known/mcp.json") {
-        return jsonResponse({ name: "agentkit-x402", version: VERSION, transport: "streamable-http", endpoint: `${origin}/mcp`, tools: MCP_TOOLS });
+        return jsonResponse({ name: "agentkit-x402", title: "AgentKit x402 Edge API & MCP", version: VERSION, icon: `${origin}/icon.svg`, transport: "streamable-http", endpoint: `${origin}/mcp`, tools: MCP_TOOLS });
       }
-      if (path === "/mcp" && request.method === "POST") {
-        return await handleMcp(request, origin);
+      if (path === "/mcp") {
+        if (request.method === "POST") return await handleMcp(request, origin);
+        return new Response(null, { status: 405, headers: corsHeaders({ Allow: "POST, OPTIONS" }) });
       }
       if (path === "/openapi.json") {
         return jsonResponse(buildOpenApi(origin));
@@ -839,11 +867,12 @@ export default {
 
         let result;
         if (path === "/v1/dns/audit") {
-          const domain = url.searchParams.get("domain");
+          const domain = url.searchParams.get("domain") || url.searchParams.get("url") || url.searchParams.get("host");
           if (!domain) return jsonResponse({ error: "Missing query parameter: domain" }, 400);
           result = await runDnsAudit(domain);
         } else if (path === "/v1/http/headers-audit") {
-          const target = url.searchParams.get("url");
+          let target = url.searchParams.get("url") || url.searchParams.get("domain");
+          if (target && !/^https?:\/\//i.test(target)) target = `https://${target}`;
           if (!target) return jsonResponse({ error: "Missing query parameter: url" }, 400);
           result = await runHeadersAudit(target);
         } else if (path === "/v1/web/extract") {
